@@ -236,6 +236,7 @@ func (m *Manager) Spawn(spec SpawnSpec) (*Task, error) {
 	cmd.Stdout = f
 	cmd.Stderr = f
 	setDetached(cmd)
+	applyExecIdentity(cmd) // drop to the low-privilege exec uid when configured
 
 	if err := cmd.Start(); err != nil {
 		_ = f.Close()

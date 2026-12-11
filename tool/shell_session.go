@@ -304,6 +304,7 @@ func (m *Manager) openSession(command, workDir string, env []string, rows, cols 
 	if e := withEnv(env); e != nil {
 		cmd.Env = e
 	}
+	applyExecIdentity(cmd) // drop to the low-privilege exec uid when configured
 	ptmx, err := startPTY(cmd, rows, cols)
 	if err != nil {
 		return nil, err

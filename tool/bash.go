@@ -164,6 +164,7 @@ func runBashSync(ctx context.Context, tc *ToolContext, command string, timeout t
 			cmd.Env = env
 		}
 	}
+	applyExecIdentity(cmd) // drop to the low-privilege exec uid when configured
 	var buf bytes.Buffer
 	cmd.Stdout = &buf
 	cmd.Stderr = &buf
