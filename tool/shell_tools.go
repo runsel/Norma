@@ -149,7 +149,7 @@ func NewShellOpen() CoreTool {
 		case "interactive":
 			by := s.waitComplete(ctx, quiet, grace, ms(0, sessWaitCapMs), pr, "")
 			out, cur, _ := s.readSince(0, 0, sessDefReadByte*4, false)
-			return jsonResult(map[string]any{"session_id": s.id, "state": "running", "done_by": by, "output": out, "cursor": cur, "running": s.running()})
+			return jsonResult(map[string]any{"session_id": s.id, "state": "running", "done_by": by, "output": wrapUntrustedOutput("TERMINAL", out), "cursor": cur, "running": s.running()})
 		case "dispatch":
 			go m.dispatchWaiter(s, quiet, grace, ms(0, sessWaitCapMs))
 			return jsonResult(map[string]any{"session_id": s.id, "state": "running", "dispatched": true})
@@ -244,7 +244,7 @@ func NewShellSend() CoreTool {
 		}
 		by := s.waitComplete(ctx, ms(a.QuietMs, sessDefQuietMs), 0, ms(a.TimeoutMs, sessWaitCapMs), pr, "")
 		out, cur, omitted := s.readSince(before, 0, sessDefReadByte, false)
-		return jsonResult(map[string]any{"session_id": s.id, "output": out, "done_by": by, "cursor": cur, "running": s.running(), "omitted": omitted})
+		return jsonResult(map[string]any{"session_id": s.id, "output": wrapUntrustedOutput("TERMINAL", out), "done_by": by, "cursor": cur, "running": s.running(), "omitted": omitted})
 	})
 }
 
@@ -280,7 +280,7 @@ func NewShellRead() CoreTool {
 		}
 		if a.View == "screen" {
 			grid, rows, cols, cx, cy := s.screen()
-			return jsonResult(map[string]any{"view": "screen", "screen": grid, "rows": rows, "cols": cols,
+			return jsonResult(map[string]any{"view": "screen", "screen": wrapUntrustedOutput("TERMINAL", grid), "rows": rows, "cols": cols,
 				"cursor": map[string]int{"row": cy, "col": cx}, "running": s.running()})
 		}
 		var from int64
@@ -298,7 +298,7 @@ func NewShellRead() CoreTool {
 		}
 		out, cur, omitted := s.readSince(from, maxLines, maxBytes, a.Drain)
 		s.setReadCursor(cur)
-		res := map[string]any{"view": "stream", "output": out, "cursor": cur, "running": s.running(), "omitted": omitted}
+		res := map[string]any{"view": "stream", "output": wrapUntrustedOutput("TERMINAL", out), "cursor": cur, "running": s.running(), "omitted": omitted}
 		if ec := s.exit(); ec != nil {
 			res["exit_code"] = *ec
 		}
