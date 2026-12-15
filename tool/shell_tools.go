@@ -54,6 +54,16 @@ func jsonResult(v any) (Result, error) {
 	return Text(string(b)), nil
 }
 
+// resolveSession finds a shell by id in the current Session first, then in the
+// process-global hold store (durable footholds), so shell_send/shell_read/shell_close
+// transparently attach to a held foothold by its hold id.
+func resolveSession(m *Manager, id string) (*ptySession, bool) {
+	if s, ok := m.session(id); ok {
+		return s, true
+	}
+	return heldStoreGet().shell(id)
+}
+
 func sessManager(tc *ToolContext) (*Manager, *Result) {
 	if InteractiveShellDisabled() {
 		r := Errorf("交互式 shell 已被全局停用(AGENT_CORE_DISABLE_INTERACTIVE_SHELL)")
@@ -195,7 +205,7 @@ func NewShellSend() CoreTool {
 			TimeoutMs   int      `json:"timeout_ms"`
 		}
 		_ = json.Unmarshal(in, &a)
-		s, ok := m.session(a.SessionID)
+		s, ok := resolveSession(m, a.SessionID)
 		if !ok {
 			return Errorf("会话不存在: " + a.SessionID), nil
 		}
@@ -274,7 +284,7 @@ func NewShellRead() CoreTool {
 			Drain       bool   `json:"drain"`
 		}
 		_ = json.Unmarshal(in, &a)
-		s, ok := m.session(a.SessionID)
+		s, ok := resolveSession(m, a.SessionID)
 		if !ok {
 			return Errorf("会话不存在: " + a.SessionID), nil
 		}
@@ -318,16 +328,19 @@ func NewShellClose() CoreTool {
 			SessionID string `json:"session_id"`
 		}
 		_ = json.Unmarshal(in, &a)
-		s, ok := m.session(a.SessionID)
-		if !ok {
-			return Errorf("会话不存在: " + a.SessionID), nil
+		if s, ok := m.session(a.SessionID); ok {
+			ec := s.exit()
+			s.kill()
+			m.sessMu.Lock()
+			delete(m.sessions, a.SessionID)
+			m.sessMu.Unlock()
+			return jsonResult(map[string]any{"closed": a.SessionID, "exit_code": exitOrNil(ec)})
 		}
-		ec := s.exit()
-		s.kill()
-		m.sessMu.Lock()
-		delete(m.sessions, a.SessionID)
-		m.sessMu.Unlock()
-		return jsonResult(map[string]any{"closed": a.SessionID, "exit_code": exitOrNil(ec)})
+		// A durable foothold (hold id) is released the same way.
+		if ec, ok := heldStoreGet().release(a.SessionID); ok {
+			return jsonResult(map[string]any{"closed": a.SessionID, "exit_code": exitOrNil(ec)})
+		}
+		return Errorf("会话不存在: " + a.SessionID), nil
 	})
 }
 

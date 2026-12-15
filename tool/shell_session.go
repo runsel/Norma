@@ -53,8 +53,9 @@ type ptySession struct {
 	mode    string // interactive | hands-free | dispatch
 	prompt  *regexp.Regexp
 
-	cmd  *exec.Cmd
-	ptmx *os.File
+	cmd    *exec.Cmd
+	ptmx   *os.File
+	cancel context.CancelFunc // cancels the process's own context (== process lifetime)
 
 	mu       sync.Mutex
 	buf      []byte // raw scrollback (ring, capped)
@@ -256,10 +257,13 @@ func (m *Manager) reapSessions() {
 func (s *ptySession) kill() {
 	s.mu.Lock()
 	s.state = "closed"
-	ptmx, cmd := s.ptmx, s.cmd
+	ptmx, cmd, cancel := s.ptmx, s.cmd, s.cancel
 	s.mu.Unlock()
 	if ptmx != nil {
 		_ = ptmx.Close()
+	}
+	if cancel != nil {
+		cancel()
 	}
 	if cmd != nil && cmd.Process != nil {
 		treeKill(cmd.Process)
@@ -286,12 +290,16 @@ func (m *Manager) session(id string) (*ptySession, bool) {
 	return s, ok
 }
 
-// openSession starts an interactive program in a fresh PTY and begins its read loop.
-func (m *Manager) openSession(command, workDir string, env []string, rows, cols int, mode string, prompt *regexp.Regexp) (*ptySession, error) {
+// buildPTYSession starts an interactive program in a fresh PTY under its OWN
+// cancelable context (ctx lifetime == process lifetime, independent of any Session's
+// rootCtx) and begins its read loop. Shared by the per-session Manager and the
+// process-global hold store (durable footholds, hold.go). Because the process is not
+// bound to a Session context, a shell can be promoted to a foothold and keep running
+// after its origin Session closes; teardown is always explicit (kill()).
+func buildPTYSession(id, command, workDir string, env []string, rows, cols int, mode string, prompt *regexp.Regexp) (*ptySession, error) {
 	if !ptySupported() {
 		return nil, fmt.Errorf("交互式 shell(PTY) 在当前平台不支持")
 	}
-	m.reapSessions()
 	if rows <= 0 {
 		rows = sessDefRows
 	}
@@ -299,7 +307,8 @@ func (m *Manager) openSession(command, workDir string, env []string, rows, cols 
 		cols = sessDefCols
 	}
 	shell, flags := shellCmd()
-	cmd := exec.CommandContext(m.rootCtx, shell, append(flags, command)...)
+	ctx, cancel := context.WithCancel(context.Background())
+	cmd := exec.CommandContext(ctx, shell, append(flags, command)...)
 	cmd.Dir = workDir
 	if e := withEnv(env); e != nil {
 		cmd.Env = e
@@ -307,27 +316,41 @@ func (m *Manager) openSession(command, workDir string, env []string, rows, cols 
 	applyExecIdentity(cmd) // drop to the low-privilege exec uid when configured
 	ptmx, err := startPTY(cmd, rows, cols)
 	if err != nil {
+		cancel()
 		return nil, err
 	}
+	s := &ptySession{
+		id: id, command: command, rows: rows, cols: cols, mode: mode, prompt: prompt,
+		cmd: cmd, ptmx: ptmx, cancel: cancel, state: "running", lastOut: time.Now(),
+		notifyCh: make(chan struct{}, 1), done: make(chan struct{}),
+	}
+	go readLoop(s)
+	return s, nil
+}
+
+// openSession starts an interactive program in a fresh PTY owned by this Session's
+// Manager (sh_N ids). The process itself is detached from the Session context (see
+// buildPTYSession); Cleanup/closeAllSessions still tears it down explicitly.
+func (m *Manager) openSession(command, workDir string, env []string, rows, cols int, mode string, prompt *regexp.Regexp) (*ptySession, error) {
+	m.reapSessions()
 	m.sessMu.Lock()
 	m.sessSeq++
 	id := fmt.Sprintf("sh_%d", m.sessSeq)
 	m.sessMu.Unlock()
-
-	s := &ptySession{
-		id: id, command: command, rows: rows, cols: cols, mode: mode, prompt: prompt,
-		cmd: cmd, ptmx: ptmx, state: "running", lastOut: time.Now(),
-		notifyCh: make(chan struct{}, 1), done: make(chan struct{}),
+	s, err := buildPTYSession(id, command, workDir, env, rows, cols, mode, prompt)
+	if err != nil {
+		return nil, err
 	}
 	m.sessMu.Lock()
 	m.sessions[id] = s
 	m.sessMu.Unlock()
-
-	go m.readLoop(s)
 	return s, nil
 }
 
-func (m *Manager) readLoop(s *ptySession) {
+// readLoop drains the PTY into the session ring buffer until EOF, then records the
+// exit status. It depends only on the session (not its Manager), so a promoted
+// foothold keeps draining after its origin Session closes.
+func readLoop(s *ptySession) {
 	b := make([]byte, 32*1024)
 	for {
 		n, err := s.ptmx.Read(b)
@@ -348,6 +371,9 @@ func (m *Manager) readLoop(s *ptySession) {
 		s.exitCode = &ec
 	}
 	s.exitedAt = time.Now()
+	if s.cancel != nil {
+		s.cancel() // release the process context on natural exit
+	}
 	s.mu.Unlock()
 	close(s.done)
 }
